@@ -62,6 +62,42 @@ def test_agent_end_to_end_flow() -> None:
     assert "proposal_artifact" in body["outputs"]
 
 
+def test_agent_planner_infers_package_workflow() -> None:
+    workspace = client.post(
+        "/api/workspaces",
+        json={
+            "opportunity_id": "OPP-PLAN",
+            "name": "Healthcare Bid",
+            "customer_name": "Health Co",
+        },
+    ).json()
+
+    client.post(
+        "/api/documents",
+        json={
+            "workspace_id": workspace["id"],
+            "filename": "rfp.txt",
+            "document_type": "RFP",
+            "parsed_text": "The platform shall support audit logging. The bidder should provide an implementation timeline.",
+        },
+    )
+
+    response = client.post(
+        "/api/agent/run",
+        json={
+            "workspace_id": workspace["id"],
+            "instruction": "Prepare a bid package for this opportunity.",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "completed"
+    assert "requirements" in body["outputs"]
+    assert "solutions" in body["outputs"]
+    assert "compliance" in body["outputs"]
+
+
 def test_delete_workspace() -> None:
     workspace = client.post(
         "/api/workspaces",

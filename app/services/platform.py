@@ -8,8 +8,8 @@ from sqlalchemy.orm import Session
 from fastapi import UploadFile
 
 from app.core.config import get_settings
-from app.db.models import AgentRunLog, BomItem, ComplianceItem, Document, ProposalArtifact, Requirement, SolutionOption, Workspace
-from app.schemas.agent import AgentRunLogRead
+from app.db.models import AgentRun, AgentRunLog, BomItem, ComplianceItem, Document, ProposalArtifact, Requirement, SolutionOption, Workspace
+from app.schemas.agent import AgentRunAccepted, AgentRunLogRead, AgentRunResponse, AgentRunStatusRead
 from app.schemas.bom import BomGenerateRequest, BomItemRead
 from app.schemas.compliance import ComplianceBuildRequest, ComplianceItemRead
 from app.schemas.document import DocumentCreate, DocumentRead, DocumentTextCreate
@@ -60,6 +60,7 @@ class PlatformService:
         if not workspace:
             return False
 
+        self.db.execute(delete(AgentRun).where(AgentRun.workspace_id == workspace_id))
         self.db.execute(delete(AgentRunLog).where(AgentRunLog.workspace_id == workspace_id))
         self.db.execute(delete(BomItem).where(BomItem.workspace_id == workspace_id))
         self.db.execute(delete(ComplianceItem).where(ComplianceItem.workspace_id == workspace_id))
@@ -399,18 +400,111 @@ class PlatformService:
             step_number=step_number,
             agent_action=action,
             tool_name=tool_name,
-            tool_input_json=json.dumps(tool_input) if tool_input is not None else None,
-            tool_output_json=json.dumps(tool_output) if tool_output is not None else None,
+            tool_input_json=self._json_dump(tool_input) if tool_input is not None else None,
+            tool_output_json=self._json_dump(tool_output) if tool_output is not None else None,
             status=status,
         )
         self.db.add(row)
         self.db.commit()
+
+    def create_agent_run(self, *, workspace_id: str, user_id: str, instruction: str) -> AgentRunAccepted:
+        row = AgentRun(
+            id=str(uuid4()),
+            workspace_id=workspace_id,
+            user_id=user_id,
+            instruction=instruction,
+            status="queued",
+            provider=self.provider_name(),
+            summary="Run accepted and waiting to start.",
+            outputs_json=json.dumps({}),
+            warnings_json=json.dumps([]),
+            current_action="Queued",
+        )
+        self.db.add(row)
+        self.db.commit()
+        return AgentRunAccepted(run_id=row.id, workspace_id=workspace_id, status=row.status)
+
+    def update_agent_run(
+        self,
+        *,
+        run_id: str,
+        status: str | None = None,
+        summary: str | None = None,
+        provider: str | None = None,
+        outputs: dict | None = None,
+        warnings: list[str] | None = None,
+        pending_approval: str | None = None,
+        current_action: str | None = None,
+        completed: bool = False,
+    ) -> AgentRunStatusRead | None:
+        row = self.db.get(AgentRun, run_id)
+        if not row:
+            return None
+        if status is not None:
+            row.status = status
+        if summary is not None:
+            row.summary = summary
+        if provider is not None:
+            row.provider = provider
+        if outputs is not None:
+            row.outputs_json = self._json_dump(outputs)
+        if warnings is not None:
+            row.warnings_json = self._json_dump(warnings)
+        if pending_approval is not None:
+            row.pending_approval = pending_approval
+        if current_action is not None:
+            row.current_action = current_action
+        if completed:
+            from app.db.models import utcnow
+
+            row.completed_at = utcnow()
+        self.db.add(row)
+        self.db.commit()
+        self.db.refresh(row)
+        return self._serialize_agent_run(row)
+
+    def get_agent_run(self, run_id: str) -> AgentRunStatusRead | None:
+        row = self.db.get(AgentRun, run_id)
+        return self._serialize_agent_run(row) if row else None
+
+    def get_latest_agent_run(self, workspace_id: str) -> AgentRunStatusRead | None:
+        row = self.db.scalars(
+            select(AgentRun).where(AgentRun.workspace_id == workspace_id).order_by(AgentRun.created_at.desc())
+        ).first()
+        return self._serialize_agent_run(row) if row else None
 
     def list_agent_logs(self, workspace_id: str) -> list[AgentRunLogRead]:
         items = self.db.scalars(
             select(AgentRunLog).where(AgentRunLog.workspace_id == workspace_id).order_by(AgentRunLog.step_number.asc())
         ).all()
         return [AgentRunLogRead.model_validate(item) for item in items]
+
+    def _serialize_agent_run(self, row: AgentRun) -> AgentRunStatusRead:
+        outputs = json.loads(row.outputs_json) if row.outputs_json else {}
+        warnings = json.loads(row.warnings_json) if row.warnings_json else []
+        return AgentRunStatusRead(
+            run_id=row.id,
+            workspace_id=row.workspace_id,
+            status=row.status,
+            summary=row.summary,
+            provider=row.provider,
+            outputs=outputs,
+            warnings=warnings,
+            pending_approval=row.pending_approval,
+            instruction=row.instruction,
+            current_action=row.current_action,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+            completed_at=row.completed_at,
+        )
+
+    def _json_dump(self, value: object) -> str:
+        return json.dumps(value, default=self._json_default)
+
+    def _json_default(self, value: object) -> object:
+        if hasattr(value, "isoformat"):
+            return value.isoformat()
+        return str(value)
 
     def build_workspace_context(self, workspace_id: str, selected_document_ids: list[str] | None = None) -> dict:
         workspace = self.db.get(Workspace, workspace_id)

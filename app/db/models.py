@@ -157,3 +157,22 @@ class AgentRunLog(Base):
     tool_output_json: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str]
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class AgentRun(Base):
+    __tablename__ = "agent_runs"
+
+    id: Mapped[str] = mapped_column(primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(ForeignKey("workspaces.id"), index=True)
+    user_id: Mapped[str]
+    instruction: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(index=True)
+    provider: Mapped[str]
+    summary: Mapped[str] = mapped_column(Text, default="")
+    outputs_json: Mapped[str | None] = mapped_column(Text)
+    warnings_json: Mapped[str | None] = mapped_column(Text)
+    pending_approval: Mapped[str | None] = mapped_column(Text)
+    current_action: Mapped[str | None]
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime)

@@ -1,14 +1,15 @@
 from uuid import uuid4
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.db.models import BomItem, ProposalArtifact
 from app.schemas.agent import AgentRunRequest, AgentRunResponse
-from app.schemas.bom import BomGenerateRequest
-from app.schemas.compliance import ComplianceBuildRequest
-from app.schemas.proposal import ProposalDraftRequest
-from app.schemas.requirement import RequirementExtractionRequest
-from app.schemas.solution import SolutionGenerateRequest
 from app.services.approvals import ApprovalService
+from app.services.orchestration.executor import ActionExecutor
+from app.services.orchestration.models import TaskPlan, ToolCapability, WorkspaceState
+from app.services.orchestration.planner import TaskPlanner
+from app.services.orchestration.policies import OrchestrationPolicy
 from app.services.platform import PlatformService
 from app.services.tools.base import ToolRegistry
 
@@ -26,15 +27,58 @@ class AgentOrchestrator:
         self.platform = platform
         self.tools = tools
         self.approvals = approvals
+        self.capabilities = [
+            ToolCapability(
+                name="extract_requirements",
+                description="Extract structured requirements from uploaded customer documents or provided text.",
+                produces=["requirements"],
+            ),
+            ToolCapability(
+                name="generate_solution_options",
+                description="Generate solution options based on extracted requirements and workspace context.",
+                produces=["solutions"],
+                requires=["requirements"],
+            ),
+            ToolCapability(
+                name="build_compliance_matrix",
+                description="Build a compliance matrix grounded in requirements, solution options, and evidence.",
+                produces=["compliance"],
+                requires=["requirements", "solutions"],
+            ),
+            ToolCapability(
+                name="generate_bom",
+                description="Generate a draft BOM from the preferred solution option.",
+                produces=["bom"],
+                requires=["solutions"],
+            ),
+            ToolCapability(
+                name="draft_proposal_section",
+                description="Draft a proposal section grounded in workspace requirements, solutions, and compliance context.",
+                produces=["proposal_artifact"],
+                requires=["requirements"],
+            ),
+        ]
+        self.planner = TaskPlanner(self.capabilities, self.tools.provider_name())
+        self.policy = OrchestrationPolicy(self.approvals)
+        self.executor = ActionExecutor(self.platform)
 
-    def run(self, payload: AgentRunRequest) -> AgentRunResponse:
-        run_id = str(uuid4())
-        instruction = payload.instruction.lower()
+    def run(self, payload: AgentRunRequest, *, run_id: str | None = None) -> AgentRunResponse:
+        run_id = run_id or str(uuid4())
         outputs: dict = {}
         warnings: list[str] = []
         provider = self.tools.provider_name()
         step_number = 1
-        context = self.platform.build_workspace_context(payload.workspace_id)
+        state = self._build_state(payload.workspace_id)
+        completed_actions: set[str] = set()
+        self.platform.update_agent_run(
+            run_id=run_id,
+            status="running",
+            summary="Planner is analyzing the task.",
+            provider=provider,
+            outputs=outputs,
+            warnings=warnings,
+            current_action="Interpret user task",
+        )
 
         self.platform.create_agent_log(
             workspace_id=payload.workspace_id,
@@ -47,9 +91,9 @@ class AgentOrchestrator:
                 "instruction": payload.instruction,
                 "provider": provider,
                 "workspace_context": {
-                    "document_count": len(context["documents"]),
-                    "requirement_count": len(context["requirements"]),
-                    "solution_count": len(context["solutions"]),
+                    "document_count": state.documents_count,
+                    "requirement_count": state.requirements_count,
+                    "solution_count": state.solutions_count,
                 },
             },
             tool_output={"provider": provider},
@@ -57,8 +101,68 @@ class AgentOrchestrator:
         )
         step_number += 1
 
-        if "crm" in instruction:
-            pending = self.approvals.check("update_crm_note", payload.approval_flags)
+        plan = self.planner.create_plan(payload.instruction, state)
+        self.platform.update_agent_run(
+            run_id=run_id,
+            status="running",
+            summary="Task plan created. Preparing execution.",
+            provider=provider,
+            outputs=outputs,
+            warnings=warnings,
+            current_action="Create task plan",
+        )
+        self.platform.create_agent_log(
+            workspace_id=payload.workspace_id,
+            run_id=run_id,
+            user_id=payload.user_id,
+            step_number=step_number,
+            action="Create task plan",
+            tool_name="task_planner",
+            tool_input={
+                "instruction": payload.instruction,
+                "available_capabilities": [item.name for item in self.capabilities],
+            },
+            tool_output={
+                "intent": plan.intent,
+                "desired_outputs": plan.desired_outputs,
+                "ordered_actions": plan.ordered_actions,
+                "notes": plan.notes,
+                "provider": provider,
+            },
+            status="success",
+        )
+        step_number += 1
+
+        approval_message = self._handle_global_approvals(plan, payload, run_id, step_number)
+        if approval_message:
+            self.platform.update_agent_run(
+                run_id=run_id,
+                status="blocked",
+                summary="User approval required before protected action can continue.",
+                provider=provider,
+                outputs=outputs,
+                warnings=warnings,
+                pending_approval=approval_message,
+                current_action="Approval required",
+            )
+            return AgentRunResponse(
+                run_id=run_id,
+                workspace_id=payload.workspace_id,
+                status="blocked",
+                summary="User approval required before protected action can continue.",
+                provider=provider,
+                outputs=outputs,
+                warnings=warnings,
+                pending_approval=approval_message,
+            )
+
+        while True:
+            next_action = self.planner.next_action(plan, state, completed_actions)
+            if self.policy.should_stop(step_count=step_number, pending_action=next_action):
+                break
+
+            capability = self._get_capability(next_action)
+            pending = self.policy.approval_required(capability, payload.approval_flags)
             if pending:
                 self.platform.create_agent_log(
                     workspace_id=payload.workspace_id,
@@ -66,10 +170,20 @@ class AgentOrchestrator:
                     user_id=payload.user_id,
                     step_number=step_number,
                     action="Approval required",
-                    tool_name="update_crm_note",
-                    tool_input={},
+                    tool_name=capability.name,
+                    tool_input={"provider": provider},
                     tool_output={"message": pending},
                     status="blocked",
+                )
+                self.platform.update_agent_run(
+                    run_id=run_id,
+                    status="blocked",
+                    summary="User approval required before protected action can continue.",
+                    provider=provider,
+                    outputs=outputs,
+                    warnings=warnings,
+                    pending_approval=pending,
+                    current_action="Approval required",
                 )
                 return AgentRunResponse(
                     run_id=run_id,
@@ -82,188 +196,60 @@ class AgentOrchestrator:
                     pending_approval=pending,
                 )
 
-        if any(keyword in instruction for keyword in ["requirement", "extract", "summarize"]):
-            workspace_documents = self.platform.list_documents(payload.workspace_id)
-            extraction_text = payload.instruction
-            document_ids = None
-            if workspace_documents:
-                extraction_text = "\n".join(filter(None, [document.parsed_text for document in workspace_documents]))
-                document_ids = [document.id for document in workspace_documents]
-            requirements, diagnostics = self.platform.extract_requirements_with_diagnostics(
-                RequirementExtractionRequest(workspace_id=payload.workspace_id, text=extraction_text)
+            self.platform.update_agent_run(
+                run_id=run_id,
+                status="running",
+                summary=f"{self._humanize_action(next_action)} in progress.",
+                provider=provider,
+                outputs=outputs,
+                warnings=warnings,
+                current_action=self._humanize_action(next_action),
             )
-            outputs["requirements"] = [item.model_dump() for item in requirements]
-            warnings.extend(diagnostics["warnings"])
+            result = self.executor.execute(next_action, payload.instruction, state)
+            completed_actions.add(next_action)
+            warnings.extend(result.warnings)
+            outputs.update(result.outputs)
             self.platform.create_agent_log(
                 workspace_id=payload.workspace_id,
                 run_id=run_id,
                 user_id=payload.user_id,
                 step_number=step_number,
-                action="Extract requirements",
-                tool_name="extract_requirements",
+                action=self._humanize_action(next_action),
+                tool_name=next_action,
                 tool_input={
-                    "provider": diagnostics["provider"],
-                    "text_preview": extraction_text[:500],
-                    "document_ids": document_ids,
-                    "context_summary": {
-                        "documents": len(context["documents"]),
-                        "selected_documents": len(context["selected_documents"]),
+                    "provider": provider,
+                    "plan_intent": plan.intent,
+                    "state_before": {
+                        "documents_count": state.documents_count,
+                        "requirements_count": state.requirements_count,
+                        "solutions_count": state.solutions_count,
+                        "compliance_count": state.compliance_count,
+                        "bom_count": state.bom_count,
+                        "proposal_count": state.proposal_count,
                     },
                 },
-                tool_output={
-                    "count": len(requirements),
-                    "provider": diagnostics["provider"],
-                    "warnings": diagnostics["warnings"],
-                    "confidence": diagnostics["confidence"],
-                },
+                tool_output=result.summary,
                 status="success",
             )
             step_number += 1
-
-        if "solution" in instruction or "option" in instruction:
-            solutions, diagnostics = self.platform.generate_solution_options_with_diagnostics(
-                SolutionGenerateRequest(workspace_id=payload.workspace_id)
-            )
-            outputs["solutions"] = [item.model_dump() for item in solutions]
-            warnings.extend(diagnostics["warnings"])
-            self.platform.create_agent_log(
-                workspace_id=payload.workspace_id,
+            state = self._build_state(payload.workspace_id)
+            self.platform.update_agent_run(
                 run_id=run_id,
-                user_id=payload.user_id,
-                step_number=step_number,
-                action="Generate solution options",
-                tool_name="generate_solution_options",
-                tool_input={
-                    "workspace_id": payload.workspace_id,
-                    "provider": diagnostics["provider"],
-                    "context_summary": {
-                        "requirements": len(self.platform.list_requirements(payload.workspace_id)),
-                        "documents": len(self.platform.list_documents(payload.workspace_id)),
-                    },
-                },
-                tool_output={
-                    "count": len(solutions),
-                    "provider": diagnostics["provider"],
-                    "warnings": diagnostics["warnings"],
-                    "confidence": diagnostics["confidence"],
-                },
-                status="success",
+                status="running",
+                summary=f"{self._humanize_action(next_action)} completed.",
+                provider=provider,
+                outputs=outputs,
+                warnings=warnings,
+                current_action=self._humanize_action(next_action),
             )
-            step_number += 1
-
-        if "compliance" in instruction:
-            requirements = outputs.get("requirements") or [
-                item.model_dump() for item in self.platform.list_requirements(payload.workspace_id)
-            ]
-            solutions = outputs.get("solutions") or [
-                item.model_dump()
-                for item in self.platform.generate_solution_options(
-                    SolutionGenerateRequest(workspace_id=payload.workspace_id)
-                )
-            ]
-            matrix, diagnostics = self.platform.build_compliance_matrix_with_diagnostics(
-                ComplianceBuildRequest(
-                    workspace_id=payload.workspace_id,
-                    solution_option_id=solutions[0]["id"],
-                    requirement_ids=[item["id"] for item in requirements],
-                )
-            )
-            outputs["compliance"] = [item.model_dump() for item in matrix]
-            warnings.extend(diagnostics["warnings"])
-            self.platform.create_agent_log(
-                workspace_id=payload.workspace_id,
-                run_id=run_id,
-                user_id=payload.user_id,
-                step_number=step_number,
-                action="Build compliance matrix",
-                tool_name="build_compliance_matrix",
-                tool_input={
-                    "workspace_id": payload.workspace_id,
-                    "solution_option_id": solutions[0]["id"],
-                    "provider": diagnostics["provider"],
-                    "requirement_count": len(requirements),
-                },
-                tool_output={
-                    "count": len(matrix),
-                    "provider": diagnostics["provider"],
-                    "warnings": diagnostics["warnings"],
-                    "confidence": diagnostics["confidence"],
-                },
-                status="success",
-            )
-            step_number += 1
-
-        if "bom" in instruction:
-            if not outputs.get("solutions"):
-                generated_solutions, diagnostics = self.platform.generate_solution_options_with_diagnostics(
-                    SolutionGenerateRequest(workspace_id=payload.workspace_id)
-                )
-                outputs["solutions"] = [item.model_dump() for item in generated_solutions]
-                warnings.extend(diagnostics["warnings"])
-            # BOM generation depends on a chosen solution option; for v1 we use the first generated option.
-            bom = self.platform.generate_bom(
-                BomGenerateRequest(
-                    workspace_id=payload.workspace_id,
-                    solution_option_id=outputs["solutions"][0]["id"],
-                )
-            )
-            outputs["bom"] = [item.model_dump() for item in bom]
-            self.platform.create_agent_log(
-                workspace_id=payload.workspace_id,
-                run_id=run_id,
-                user_id=payload.user_id,
-                step_number=step_number,
-                action="Generate BOM",
-                tool_name="generate_bom",
-                tool_input={"workspace_id": payload.workspace_id, "provider": self.platform.provider_name()},
-                tool_output={"count": len(bom), "provider": self.platform.provider_name(), "mode": "deterministic-local"},
-                status="success",
-            )
-            step_number += 1
-
-        if "proposal" in instruction or "executive summary" in instruction:
-            artifact, diagnostics = self.platform.draft_proposal_section_with_diagnostics(
-                ProposalDraftRequest(
-                    workspace_id=payload.workspace_id,
-                    section_name="Executive Summary",
-                    inputs={"instruction": payload.instruction},
-                )
-            )
-            outputs["proposal_artifact"] = artifact.model_dump()
-            warnings.extend(diagnostics["warnings"])
-            self.platform.create_agent_log(
-                workspace_id=payload.workspace_id,
-                run_id=run_id,
-                user_id=payload.user_id,
-                step_number=step_number,
-                action="Draft proposal section",
-                tool_name="draft_proposal_section",
-                tool_input={
-                    "section_name": "Executive Summary",
-                    "provider": diagnostics["provider"],
-                    "context_summary": {
-                        "requirements": len(self.platform.list_requirements(payload.workspace_id)),
-                        "solutions": len(outputs.get("solutions") or []),
-                        "compliance_items": len(outputs.get("compliance") or []),
-                    },
-                },
-                tool_output={
-                    "artifact_id": artifact.id,
-                    "provider": diagnostics["provider"],
-                    "warnings": diagnostics["warnings"],
-                    "confidence": diagnostics["confidence"],
-                },
-                status="success",
-            )
-            step_number += 1
 
         summary = "Task completed with grounded workflow outputs."
         if not outputs:
-            summary = "Instruction captured. No matching workflow branch was triggered."
+            summary = "Instruction captured. The planner found no executable task sequence."
         elif warnings:
             summary = "Task completed with grounded workflow outputs and some provider fallbacks."
 
-        return AgentRunResponse(
+        response = AgentRunResponse(
             run_id=run_id,
             workspace_id=payload.workspace_id,
             status="completed",
@@ -271,4 +257,87 @@ class AgentOrchestrator:
             provider=provider,
             outputs=outputs,
             warnings=warnings,
+            instruction=payload.instruction,
         )
+        self.platform.update_agent_run(
+            run_id=run_id,
+            status=response.status,
+            summary=response.summary,
+            provider=response.provider,
+            outputs=response.outputs,
+            warnings=response.warnings,
+            current_action="Completed",
+            completed=True,
+        )
+        return response
+
+    def _build_state(self, workspace_id: str) -> WorkspaceState:
+        context = self.platform.build_workspace_context(workspace_id)
+        bom_count = self.db.scalar(select(func.count()).select_from(BomItem).where(BomItem.workspace_id == workspace_id)) or 0
+        proposal_count = self.db.scalar(
+            select(func.count()).select_from(ProposalArtifact).where(ProposalArtifact.workspace_id == workspace_id)
+        ) or 0
+        outputs_available: set[str] = set()
+        if context.get("documents"):
+            outputs_available.add("documents")
+        if context.get("requirements"):
+            outputs_available.add("requirements")
+        if context.get("solutions"):
+            outputs_available.add("solutions")
+        if context.get("compliance"):
+            outputs_available.add("compliance")
+        if bom_count:
+            outputs_available.add("bom")
+        if proposal_count:
+            outputs_available.add("proposal_artifact")
+        return WorkspaceState(
+            workspace_id=workspace_id,
+            provider=self.tools.provider_name(),
+            context=context,
+            outputs_available=outputs_available,
+            documents_count=len(context.get("documents") or []),
+            requirements_count=len(context.get("requirements") or []),
+            solutions_count=len(context.get("solutions") or []),
+            compliance_count=len(context.get("compliance") or []),
+            bom_count=bom_count,
+            proposal_count=proposal_count,
+        )
+
+    def _get_capability(self, action_name: str) -> ToolCapability:
+        for capability in self.capabilities:
+            if capability.name == action_name:
+                return capability
+        raise KeyError(f"Unknown capability: {action_name}")
+
+    def _humanize_action(self, action_name: str) -> str:
+        return {
+            "extract_requirements": "Extract requirements",
+            "generate_solution_options": "Generate solution options",
+            "build_compliance_matrix": "Build compliance matrix",
+            "generate_bom": "Generate BOM",
+            "draft_proposal_section": "Draft proposal section",
+        }.get(action_name, action_name)
+
+    def _handle_global_approvals(
+        self,
+        plan: TaskPlan,
+        payload: AgentRunRequest,
+        run_id: str,
+        step_number: int,
+    ) -> str | None:
+        if "crm" not in payload.instruction.lower():
+            return None
+        pending = self.approvals.check("update_crm_note", payload.approval_flags)
+        if pending:
+            self.platform.create_agent_log(
+                workspace_id=payload.workspace_id,
+                run_id=run_id,
+                user_id=payload.user_id,
+                step_number=step_number,
+                action="Approval required",
+                tool_name="update_crm_note",
+                tool_input={"plan_intent": plan.intent},
+                tool_output={"message": pending},
+                status="blocked",
+            )
+        return pending

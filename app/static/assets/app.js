@@ -10,6 +10,16 @@ const state = {
   proposal: null,
   logs: [],
   chatRuns: [],
+  currentRunId: null,
+  agentActivity: {
+    running: false,
+    startedAt: null,
+    instruction: "",
+    steps: [],
+    lastSummary: "",
+    status: "idle",
+    planner: null,
+  },
 };
 
 const workspaceForm = document.getElementById("workspace-form");
@@ -28,8 +38,14 @@ const proposalPanel = document.getElementById("proposal-panel");
 const logsTable = document.getElementById("logs-table");
 const chatHistory = document.getElementById("chat-history");
 const chatStatus = document.getElementById("chat-status");
+const agentActivity = document.getElementById("agent-activity");
 const deleteWorkspaceButton = document.getElementById("delete-workspace");
 const documentFileInput = document.getElementById("document-file");
+const chatInput = document.getElementById("chat-input");
+const runDefaultFlowButton = document.getElementById("run-default-flow");
+const chatSubmitButton = chatForm.querySelector('button[type="submit"]');
+let activityTimer = null;
+let runPollTimer = null;
 
 async function api(path, options = {}) {
   const headers = { ...(options.headers || {}) };
@@ -67,6 +83,126 @@ function setStatus(message, isError = false) {
 
 function clearStatus() {
   chatStatus.classList.add("hidden");
+}
+
+function inferAgentSteps(instruction) {
+  const lowered = instruction.toLowerCase();
+  const steps = [];
+  const isPackage = ["bid package", "presales package", "response package", "full package"].some((phrase) => lowered.includes(phrase));
+
+  if (isPackage || ["requirement", "extract", "summary", "summarize", "intake", "analyze"].some((term) => lowered.includes(term))) {
+    steps.push("Extract requirements");
+  }
+  if (isPackage || ["solution", "option", "architecture", "design"].some((term) => lowered.includes(term))) {
+    steps.push("Generate solution options");
+  }
+  if (isPackage || ["compliance", "comply", "matrix"].some((term) => lowered.includes(term))) {
+    steps.push("Build compliance matrix");
+  }
+  if (isPackage || ["bom", "bill of materials", "bill-of-materials"].some((term) => lowered.includes(term))) {
+    steps.push("Generate BOM");
+  }
+  if (isPackage || ["proposal", "executive summary", "draft", "response section"].some((term) => lowered.includes(term))) {
+    steps.push("Draft proposal section");
+  }
+
+  return steps.length ? steps : ["Interpret task", "Evaluate workspace state", "Choose next action"];
+}
+
+function setBusy(isBusy) {
+  chatInput.disabled = isBusy;
+  chatSubmitButton.disabled = isBusy;
+  runDefaultFlowButton.disabled = isBusy;
+  chatForm.classList.toggle("is-busy", isBusy);
+}
+
+function extractPlannerData(logs) {
+  const plannerLog = [...logs].reverse().find((row) => row.tool_name === "task_planner");
+  if (!plannerLog || !plannerLog.tool_output_json) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(plannerLog.tool_output_json);
+    return {
+      intent: parsed.intent || "",
+      desiredOutputs: Array.isArray(parsed.desired_outputs) ? parsed.desired_outputs : [],
+      orderedActions: Array.isArray(parsed.ordered_actions) ? parsed.ordered_actions : [],
+      notes: Array.isArray(parsed.notes) ? parsed.notes : [],
+      mode: Array.isArray(parsed.notes)
+        ? (parsed.notes.find((note) => String(note).startsWith("planner-mode:")) || "").replace("planner-mode:", "").trim()
+        : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function renderAgentActivity() {
+  const activity = state.agentActivity;
+  if (!activity.running && !activity.lastSummary) {
+    agentActivity.className = "agent-activity empty-state";
+    agentActivity.textContent = "Agent idle. Submit a task to start orchestration.";
+    return;
+  }
+
+  const elapsedSeconds = activity.running && activity.startedAt
+    ? Math.max(0, Math.floor((Date.now() - activity.startedAt) / 1000))
+    : null;
+  const completedSteps = activity.running ? Math.max(0, state.logs.length - 2) : activity.steps.length;
+  const stepsMarkup = activity.steps.map((step, index) => {
+    let stateClass = "";
+    if (activity.running && index === Math.min(completedSteps, activity.steps.length - 1)) {
+      stateClass = "active";
+    } else if (index < completedSteps || (!activity.running && activity.lastSummary)) {
+      stateClass = "done";
+    }
+    return `<div class="agent-step ${stateClass}"><span class="agent-step-dot"></span><span>${step}</span></div>`;
+  }).join("");
+
+  const title = activity.running ? "Agent is working" : "Latest run";
+  const meta = activity.running
+    ? `Elapsed: ${elapsedSeconds}s`
+    : activity.lastSummary;
+  const spinner = activity.running ? '<span class="agent-spinner"></span>' : "";
+  const badgeClass = activity.running ? "running" : (activity.status === "failed" ? "failed" : "completed");
+  const badgeLabel = activity.running ? "Running" : (activity.status === "failed" ? "Failed" : "Completed");
+  const planner = activity.planner;
+  const plannerMarkup = planner
+    ? `
+      <div class="planner-mode">
+        <span class="agent-status-badge ${planner.mode === "openai" ? "running" : "completed"}">Planner: ${planner.mode || "unknown"}</span>
+      </div>
+      <div class="agent-task-copy">
+        <strong>Planner intent:</strong> ${planner.intent || "Not captured"}
+      </div>
+      <div class="agent-plan-grid">
+        <div>
+          <div class="agent-plan-label">Desired outputs</div>
+          <div class="agent-plan-list">${planner.desiredOutputs.length ? planner.desiredOutputs.join(", ") : "Not available"}</div>
+        </div>
+        <div>
+          <div class="agent-plan-label">Ordered actions</div>
+          <div class="agent-plan-list">${planner.orderedActions.length ? planner.orderedActions.join(" -> ") : "Planner is preparing actions"}</div>
+        </div>
+      </div>
+    `
+    : `
+      <div class="agent-task-copy">
+        <strong>Planner activity:</strong> ${activity.running ? "Analyzing instruction and workspace state." : "Planner details not available yet."}
+      </div>
+    `;
+  agentActivity.className = activity.running ? "agent-activity running" : "agent-activity";
+  agentActivity.innerHTML = `
+    <div class="agent-activity-head">
+      <div class="agent-activity-title">${spinner}<span>${title}</span></div>
+      <span class="agent-status-badge ${badgeClass}">${badgeLabel}</span>
+    </div>
+    <div class="agent-meta">${state.activeWorkspace ? state.activeWorkspace.name : "No workspace selected"}</div>
+    <div class="agent-meta">${meta}</div>
+    <div class="agent-task-copy"><strong>Current task:</strong> ${activity.instruction || "No active instruction."}</div>
+    ${plannerMarkup}
+    <div class="agent-activity-steps">${stepsMarkup}</div>
+  `;
 }
 
 function renderWorkspaceList() {
@@ -284,23 +420,55 @@ function renderLogs() {
 function renderChatRuns() {
   chatHistory.innerHTML = "";
   if (!state.chatRuns.length) {
-    chatHistory.innerHTML = '<div class="empty-state">No chat runs yet.</div>';
-    return;
+    if (!state.agentActivity.running) {
+      chatHistory.innerHTML = '<div class="empty-state">No chat runs yet.</div>';
+      return;
+    }
   }
 
-  state.chatRuns.slice().reverse().forEach((run) => {
+  const runsToRender = state.chatRuns.slice().reverse();
+  if (state.agentActivity.running) {
+    runsToRender.unshift({
+      status: "running",
+      provider: "open",
+      run_id: state.currentRunId || "live-run",
+      summary: state.agentActivity.lastSummary || "The agent is currently executing the requested workflow.",
+      warnings: [],
+      instruction: state.agentActivity.instruction,
+      planner: state.agentActivity.planner,
+    });
+  }
+
+  runsToRender.forEach((run) => {
     const card = document.createElement("div");
-    card.className = "chat-card";
+    card.className = run.status === "running" ? "chat-card running" : "chat-card";
     const warningMarkup = Array.isArray(run.warnings) && run.warnings.length
       ? `<p class="panel-warning">${run.warnings.join(" ")}</p>`
+      : "";
+    const instructionMarkup = run.instruction
+      ? `<div class="agent-task-copy"><strong>Task:</strong> ${run.instruction}</div>`
+      : "";
+    const plannerMarkup = run.planner
+      ? `
+        <div class="planner-mode">
+          <span class="agent-status-badge ${run.planner.mode === "openai" ? "running" : "completed"}">Planner: ${run.planner.mode || "unknown"}</span>
+        </div>
+        <div class="agent-task-copy">
+          <strong>Planner:</strong> ${run.planner.intent || "Task plan captured"}
+        </div>
+        <div class="agent-meta">Outputs: ${run.planner.desiredOutputs.join(", ") || "n/a"}</div>
+        <div class="agent-meta">Actions: ${run.planner.orderedActions.join(" -> ") || "n/a"}</div>
+      `
       : "";
     card.innerHTML = `
       <div class="section-head">
         <h2>${run.status}</h2>
-        <span class="badge">${run.provider || "unknown"}</span>
+        <span class="agent-status-badge ${run.status === "running" ? "running" : "completed"}">${run.status}</span>
       </div>
-      <p><strong>Run:</strong> ${run.run_id.slice(0, 8)}</p>
+      <p><strong>Run:</strong> ${String(run.run_id).slice(0, 8)}</p>
       <p>${run.summary}</p>
+      ${instructionMarkup}
+      ${plannerMarkup}
       ${warningMarkup}
     `;
     chatHistory.appendChild(card);
@@ -318,6 +486,7 @@ function renderAll() {
   renderProposal();
   renderLogs();
   renderChatRuns();
+  renderAgentActivity();
 }
 
 async function loadWorkspaces() {
@@ -358,6 +527,8 @@ async function selectWorkspace(workspaceId) {
   state.compliance = [];
   state.bom = [];
   state.proposal = null;
+  state.currentRunId = null;
+  state.agentActivity.planner = extractPlannerData(logs);
   renderAll();
 }
 
@@ -482,19 +653,125 @@ async function runAgentInstruction(instruction) {
     return;
   }
 
-  setStatus("Running agent workflow...");
-  const result = await api("/api/agent/run", {
-    method: "POST",
-    body: JSON.stringify({
-      workspace_id: state.activeWorkspace.id,
+    state.agentActivity = {
+      running: true,
+      startedAt: Date.now(),
       instruction,
-    }),
+      steps: inferAgentSteps(instruction),
+      lastSummary: "",
+      status: "running",
+      planner: {
+        intent: "Planner is analyzing the task",
+        desiredOutputs: [],
+        orderedActions: [],
+        notes: [],
+      },
+    };
+  setBusy(true);
+  renderAgentActivity();
+  setStatus("Running agent workflow...");
+  if (activityTimer) {
+    clearInterval(activityTimer);
+  }
+  activityTimer = setInterval(() => renderAgentActivity(), 1000);
+  if (runPollTimer) {
+    clearInterval(runPollTimer);
+  }
+
+  try {
+    const accepted = await api("/api/agent/start", {
+      method: "POST",
+      body: JSON.stringify({
+        workspace_id: state.activeWorkspace.id,
+        instruction,
+      }),
+    });
+    state.currentRunId = accepted.run_id;
+    state.agentActivity.lastSummary = "Task accepted. Planner and executor are starting.";
+    renderAll();
+    setStatus("Agent run started.");
+
+    await pollAgentRunUntilComplete(accepted.run_id, instruction);
+  } catch (error) {
+    state.agentActivity = {
+      running: false,
+      startedAt: null,
+      instruction,
+      steps: inferAgentSteps(instruction),
+      lastSummary: "Run failed before completion.",
+      status: "failed",
+      planner: state.agentActivity.planner,
+    };
+    renderAgentActivity();
+    throw error;
+  } finally {
+    if (activityTimer) {
+      clearInterval(activityTimer);
+      activityTimer = null;
+    }
+    setBusy(false);
+    renderAgentActivity();
+  }
+}
+
+async function pollAgentRunUntilComplete(runId, instruction) {
+  return new Promise((resolve, reject) => {
+    const poll = async () => {
+      try {
+        const [run, logs] = await Promise.all([
+          api(`/api/agent/runs/${runId}`),
+          api(`/api/agent/logs/${state.activeWorkspace.id}`),
+        ]);
+        state.logs = logs;
+        const planner = extractPlannerData(logs);
+        state.agentActivity.planner = planner;
+        state.agentActivity.lastSummary = run.summary || state.agentActivity.lastSummary;
+        state.agentActivity.status = run.status;
+        state.agentActivity.instruction = instruction;
+        if (run.current_action) {
+          state.agentActivity.lastSummary = `${run.current_action}. ${run.summary || ""}`.trim();
+        }
+
+        if (["completed", "blocked", "failed"].includes(run.status)) {
+          if (runPollTimer) {
+            clearInterval(runPollTimer);
+            runPollTimer = null;
+          }
+          state.agentActivity = {
+            running: false,
+            startedAt: null,
+            instruction,
+            steps: inferAgentSteps(instruction),
+            lastSummary: run.summary,
+            status: run.status,
+            planner,
+          };
+          state.currentRunId = run.run_id;
+          state.chatRuns.push({
+            ...run,
+            run_id: run.run_id,
+            planner,
+          });
+          normalizeAgentOutputs(run.outputs || {});
+          renderAll();
+          setStatus(`Run ${run.status}: ${run.summary}`, run.status === "failed");
+          resolve(run);
+          return;
+        }
+
+        renderAll();
+      } catch (error) {
+        if (runPollTimer) {
+          clearInterval(runPollTimer);
+          runPollTimer = null;
+        }
+        reject(error);
+      }
+    };
+
+    runPollTimer = setInterval(poll, 1200);
+    poll().catch(reject);
   });
-  state.chatRuns.push(result);
-  normalizeAgentOutputs(result.outputs || {});
-  state.logs = await api(`/api/agent/logs/${state.activeWorkspace.id}`);
-  renderAll();
-  setStatus(`Run completed: ${result.summary}`);
 }
 
 async function refreshRequirements() {

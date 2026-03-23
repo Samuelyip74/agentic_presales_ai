@@ -19,6 +19,30 @@ class AgentRunResponse(BaseModel):
     outputs: dict
     warnings: list[str] = Field(default_factory=list)
     pending_approval: str | None = None
+    instruction: str | None = None
+    current_action: str | None = None
+
+
+class AgentRunAccepted(BaseModel):
+    run_id: str
+    workspace_id: str
+    status: str
+
+
+class AgentRunStatusRead(BaseModel):
+    run_id: str
+    workspace_id: str
+    status: str
+    summary: str
+    provider: str
+    outputs: dict = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+    pending_approval: str | None = None
+    instruction: str | None = None
+    current_action: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    completed_at: datetime | None = None
 
 
 class AgentRunLogRead(BaseModel):
