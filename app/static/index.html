@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Presales Agentic AI Platform</title>
+  <link rel="stylesheet" href="/static/assets/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <p class="eyebrow">Presales Agentic AI</p>
+        <h1>Opportunity Workbench</h1>
+        <p class="muted">Workspace management, grounded generation, and chat-driven tasking in one view.</p>
+      </div>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>Create Workspace</h2>
+        </div>
+        <form id="workspace-form" class="stack">
+          <label>
+            Opportunity ID
+            <input name="opportunity_id" placeholder="OPP-2026-001" required>
+          </label>
+          <label>
+            Opportunity Name
+            <input name="name" placeholder="National Hospital RFP" required>
+          </label>
+          <label>
+            Customer Name
+            <input name="customer_name" placeholder="Acme Health" required>
+          </label>
+          <label>
+            Industry
+            <input name="industry" placeholder="Healthcare">
+          </label>
+          <label>
+            Region
+            <input name="region" placeholder="Singapore">
+          </label>
+          <label>
+            Due Date
+            <input name="due_date" placeholder="2026-04-15">
+          </label>
+          <button type="submit" class="primary">Create Workspace</button>
+        </form>
+      </section>
+
+      <section class="card grow">
+        <div class="section-head">
+          <h2>Workspaces</h2>
+          <button id="refresh-workspaces" class="ghost" type="button">Refresh</button>
+        </div>
+        <div id="workspace-list" class="workspace-list"></div>
+      </section>
+    </aside>
+
+    <main class="main">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">Active Workspace</p>
+          <h2 id="workspace-title">Select or create a workspace</h2>
+          <p id="workspace-meta" class="muted">The dashboard will populate once a workspace is active.</p>
+        </div>
+        <div class="hero-actions">
+          <button id="delete-workspace" class="ghost danger" type="button">Delete Workspace</button>
+          <a class="ghost" href="/docs" target="_blank" rel="noreferrer">API Docs</a>
+          <a class="ghost" href="/api/health" target="_blank" rel="noreferrer">Health</a>
+        </div>
+      </header>
+
+      <section class="grid-two">
+          <section class="card">
+            <div class="section-head">
+              <h2>Document Intake</h2>
+            </div>
+            <form id="document-form" class="stack">
+              <label>
+                Upload File
+                <input id="document-file" name="file" type="file" accept=".txt,.md,.csv,.json,.log,.pdf,.docx,.xlsx,.pptx">
+              </label>
+              <label>
+                Document Type
+                <select name="document_type">
+                  <option>RFP</option>
+                <option>Compliance Sheet</option>
+                <option>BoQ</option>
+                  <option>Technical Annex</option>
+                  <option>Past Proposal</option>
+                </select>
+              </label>
+              <label>
+                Manual Text Fallback / Notes
+                <textarea name="parsed_text" rows="6" placeholder="Paste text here if you want to intake content without uploading a file, or to help extraction for formats that are not parsed yet."></textarea>
+              </label>
+              <button type="submit" class="primary">Ingest Document</button>
+            </form>
+            <div id="documents-panel" class="panel-list"></div>
+            <div id="document-preview" class="proposal-panel empty-state">Select a document to preview its extracted text.</div>
+          </section>
+
+        <section class="card">
+          <div class="section-head">
+            <h2>Chat Tasking</h2>
+            <button id="run-default-flow" class="ghost" type="button">Run Default Flow</button>
+          </div>
+          <form id="chat-form" class="stack">
+            <label>
+              Instruction
+              <textarea id="chat-input" rows="7" placeholder="Summarize the tender, extract mandatory requirements, generate two solution options, build compliance, generate a BOM, and draft the executive summary." required></textarea>
+            </label>
+            <button type="submit" class="primary">Run Agent Task</button>
+          </form>
+          <div id="chat-status" class="status-banner hidden"></div>
+          <div id="chat-history" class="chat-history"></div>
+        </section>
+      </section>
+
+      <section class="results-grid">
+        <section class="card">
+          <div class="section-head">
+            <h2>Requirements</h2>
+            <button id="refresh-requirements" class="ghost" type="button">Refresh</button>
+          </div>
+          <div id="requirements-table" class="table-shell empty-state">No requirements yet.</div>
+        </section>
+
+        <section class="card">
+          <div class="section-head">
+            <h2>Solutions</h2>
+          </div>
+          <div id="solutions-panel" class="panel-list empty-state">No solution options yet.</div>
+        </section>
+
+        <section class="card">
+          <div class="section-head">
+            <h2>Compliance Matrix</h2>
+          </div>
+          <div id="compliance-table" class="table-shell empty-state">No compliance items yet.</div>
+        </section>
+
+        <section class="card">
+          <div class="section-head">
+            <h2>BOM Draft</h2>
+          </div>
+          <div id="bom-table" class="table-shell empty-state">No BOM items yet.</div>
+        </section>
+
+        <section class="card wide">
+          <div class="section-head">
+            <h2>Proposal Draft</h2>
+          </div>
+          <div id="proposal-panel" class="proposal-panel empty-state">No proposal draft yet.</div>
+        </section>
+
+        <section class="card wide">
+          <div class="section-head">
+            <h2>Agent Audit Log</h2>
+            <button id="refresh-logs" class="ghost" type="button">Refresh</button>
+          </div>
+          <div id="logs-table" class="table-shell empty-state">No agent logs yet.</div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <template id="workspace-item-template">
+    <button type="button" class="workspace-item">
+      <span class="workspace-name"></span>
+      <span class="workspace-sub"></span>
+    </button>
+  </template>
+
+  <script src="/static/assets/app.js" defer></script>
+</body>
+</html>

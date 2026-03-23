@@ -1,0 +1,63 @@
+Metadata-Version: 2.4
+Name: presales-agentic-ai
+Version: 0.1.0
+Summary: Backend-first Presales Agentic AI Platform scaffold
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: fastapi<1.0.0,>=0.115.0
+Requires-Dist: openai<2.0.0,>=1.109.1
+Requires-Dist: openpyxl<4.0.0,>=3.1.5
+Requires-Dist: pypdf<6.0.0,>=5.4.0
+Requires-Dist: pydantic-settings<3.0.0,>=2.6.0
+Requires-Dist: python-docx<2.0.0,>=1.1.2
+Requires-Dist: python-multipart<1.0.0,>=0.0.9
+Requires-Dist: python-pptx<2.0.0,>=1.0.2
+Requires-Dist: sqlalchemy<3.0.0,>=2.0.36
+Requires-Dist: uvicorn<1.0.0,>=0.32.0
+Provides-Extra: dev
+Requires-Dist: httpx<1.0.0,>=0.28.0; extra == "dev"
+Requires-Dist: pytest<9.0.0,>=8.3.0; extra == "dev"
+
+# Presales Agentic AI Platform
+
+Backend-first implementation scaffold for the functional specification provided in this repository.
+
+## Included
+
+- FastAPI application with modular route groups
+- SQLAlchemy data models for core entities
+- Typed request and response schemas
+- Agent orchestration loop with audit logging
+- Mock tool layer for ingestion, retrieval, compliance, BOM, and proposal workflows
+- Approval gate framework for protected actions
+- Basic automated coverage for health, workspace creation, and an end-to-end agent task
+
+## Current API
+
+- `GET /` web UI
+- `GET /docs` Swagger UI
+- `GET /api/health` health check
+- `POST /api/workspaces` create workspace
+- `GET /api/workspaces` list workspaces
+- `POST /api/documents` register and parse a document
+- `POST /api/requirements/extract` extract structured requirements
+- `POST /api/solutions/generate` generate solution options
+- `POST /api/compliance/build` build compliance matrix
+- `POST /api/bom/generate` generate BOM draft
+- `POST /api/proposal/draft` draft proposal content
+- `POST /api/agent/run` run the presales orchestrator workflow
+- `GET /api/agent/logs/{workspace_id}` inspect audit logs
+
+## Run
+
+```bash
+pip install -e .[dev]
+uvicorn app.main:app --reload
+pytest
+```
+
+## Notes
+
+- The current implementation uses local deterministic services for parsing, retrieval, extraction, solutioning, compliance, BOM generation, and proposal drafting.
+- The architecture is intentionally pluggable so production parsers, vector retrieval, object storage, and model providers can be swapped in behind the service interfaces.
+- The current application includes a browser UI for workspace management and chat tasking at `/`.

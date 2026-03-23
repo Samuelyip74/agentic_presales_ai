@@ -1,0 +1,6 @@
+venv
+__pycache__/
+*.pyc
+presales_agentic_ai.db
+.env
+data
