@@ -1,5 +1,7 @@
 import json
 import re
+from urllib.parse import quote_plus
+from urllib.request import Request, urlopen
 from collections import Counter
 from dataclasses import dataclass
 from math import sqrt
@@ -41,6 +43,55 @@ STOP_WORDS = {
     "will",
     "shall",
     "should",
+}
+
+PRODUCT_CATALOG = [
+    {
+        "vendor": "Alcatel-Lucent Enterprise",
+        "product_name": "OmniSwitch",
+        "family": "Campus Ethernet Switches",
+        "description": "Enterprise campus switching portfolio for secure LAN access and core connectivity.",
+        "keywords": ["switch", "lan", "campus", "ethernet", "access layer", "core", "network"],
+        "fit_notes": "Suitable when requirements point to campus switching, access network segmentation, and wired infrastructure refresh.",
+    },
+    {
+        "vendor": "Alcatel-Lucent Enterprise",
+        "product_name": "OmniAccess Stellar",
+        "family": "Wireless LAN",
+        "description": "Enterprise Wi-Fi access point and WLAN management portfolio for secure wireless access.",
+        "keywords": ["wifi", "wireless", "wlan", "access point", "mobility", "ssid"],
+        "fit_notes": "Suitable for wireless access, branch connectivity, and secure campus Wi-Fi requirements.",
+    },
+    {
+        "vendor": "Alcatel-Lucent Enterprise",
+        "product_name": "OmniVista",
+        "family": "Network Management",
+        "description": "Unified network management, monitoring, and policy orchestration platform.",
+        "keywords": ["management", "monitoring", "orchestration", "policy", "visibility", "dashboard"],
+        "fit_notes": "Suitable when centralized monitoring, network administration, and policy management are required.",
+    },
+    {
+        "vendor": "Alcatel-Lucent Enterprise",
+        "product_name": "OmniPCX Enterprise",
+        "family": "Unified Communications",
+        "description": "Enterprise communications platform for voice, collaboration, and telephony workloads.",
+        "keywords": ["voice", "telephony", "pbx", "communications", "collaboration", "call center"],
+        "fit_notes": "Suitable for enterprise telephony modernization and unified communications requirements.",
+    },
+    {
+        "vendor": "Alcatel-Lucent Enterprise",
+        "product_name": "Rainbow",
+        "family": "Cloud Collaboration",
+        "description": "Cloud collaboration and communications platform supporting messaging, meetings, and hybrid communication flows.",
+        "keywords": ["collaboration", "cloud", "meeting", "messaging", "hybrid work", "ucaas"],
+        "fit_notes": "Suitable when the request targets collaboration, messaging, hybrid work, or cloud communications.",
+    },
+]
+
+VENDOR_DOMAINS = {
+    "alcatel-lucent enterprise": ["al-enterprise.com"],
+    "alcatel lucent enterprise": ["al-enterprise.com"],
+    "ale": ["al-enterprise.com"],
 }
 
 
@@ -266,6 +317,310 @@ class RealToolRegistry:
             )
 
         return ToolResult(status="success", data={"requirements": requirements}, confidence=0.79 if requirements else 0.3)
+
+    def search_web(self, payload: dict) -> ToolResult:
+        query = (payload.get("query") or "").strip()
+        if not query:
+            return ToolResult(status="error", errors=["search_web requires a non-empty query"], confidence=0.0)
+
+        max_results = max(1, min(int(payload.get("max_results", 5)), 8))
+        domains_allowlist = [domain.strip().lower() for domain in (payload.get("domains_allowlist") or []) if domain]
+        if domains_allowlist:
+            domain_clause = " OR ".join(f"site:{domain}" for domain in domains_allowlist)
+            query = f"{query} ({domain_clause})"
+        url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}"
+        request = Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            },
+        )
+        try:
+            with urlopen(request, timeout=10) as response:
+                html = response.read().decode("utf-8", errors="ignore")
+        except Exception as exc:
+            return ToolResult(status="partial", data={"results": []}, warnings=[f"Web search failed: {exc}"], confidence=0.2)
+
+        pattern = re.compile(
+            r'<a[^>]+class="result__a"[^>]+href="(?P<url>[^"]+)"[^>]*>(?P<title>.*?)</a>.*?(?:<a[^>]+class="result__snippet"[^>]*>(?P<snippet_a>.*?)</a>|<div[^>]+class="result__snippet"[^>]*>(?P<snippet_div>.*?)</div>)',
+            re.IGNORECASE | re.DOTALL,
+        )
+        results = []
+        for index, match in enumerate(pattern.finditer(html)):
+            title = self._clean_html(match.group("title"))
+            snippet = self._clean_html(match.group("snippet_a") or match.group("snippet_div") or "")
+            result_url = self._clean_html(match.group("url"))
+            if not title or not result_url:
+                continue
+            if domains_allowlist and not any(domain in result_url.lower() for domain in domains_allowlist):
+                continue
+            results.append(
+                {
+                    "title": title,
+                    "url": result_url,
+                    "snippet": snippet,
+                    "rank": index + 1,
+                    "source_type": "external-web",
+                }
+            )
+            if len(results) >= max_results:
+                break
+
+        warnings = []
+        status = "success" if results else "partial"
+        if not results:
+            warnings.append("No web results were extracted from the search provider response.")
+
+        evidence = [
+            EvidenceRef(
+                source_title=item["title"],
+                source_type="external-web",
+                source_reference=item["url"],
+                snippet_text=item["snippet"],
+                relevance_score=max(0.1, round(1 - ((item["rank"] - 1) * 0.12), 2)),
+            )
+            for item in results
+        ]
+        return ToolResult(
+            status=status,
+            data={"results": results},
+            evidence=evidence,
+            warnings=warnings,
+            confidence=0.68 if results else 0.2,
+        )
+
+    def search_product_catalog(self, payload: dict) -> ToolResult:
+        query = (payload.get("query") or "").strip()
+        if not query:
+            return ToolResult(status="error", errors=["search_product_catalog requires a non-empty query"], confidence=0.0)
+
+        vendor = (payload.get("vendor") or self._infer_vendor_from_text(query) or "").strip()
+        source_mode = (payload.get("source_mode") or "hybrid").strip().lower()
+        query_tokens = set(tokenize(query))
+
+        local_matches = self._search_local_product_catalog(query=query, vendor=vendor)
+        web_matches: list[dict] = []
+        warnings: list[str] = []
+
+        if source_mode in {"web", "hybrid"}:
+            web_matches, web_warnings = self._search_vendor_product_catalog_web(
+                query=query,
+                vendor=vendor,
+                query_tokens=query_tokens,
+            )
+            warnings.extend(web_warnings)
+
+        merged_matches = self._merge_product_matches(local_matches, web_matches)
+        matches = merged_matches[:5]
+        evidence = [
+            EvidenceRef(
+                source_title=item["product_name"],
+                source_type="product-catalog",
+                source_reference=item.get("source_url") or item["vendor"],
+                snippet_text=item["description"],
+                relevance_score=item["score"],
+            )
+            for item in matches
+        ]
+        status = "success" if matches else "partial"
+        if not matches:
+            warnings.append("No structured product catalog match was found for the query.")
+        return ToolResult(
+            status=status,
+            data={"matches": matches},
+            evidence=evidence,
+            warnings=warnings,
+            confidence=matches[0]["score"] if matches else 0.2,
+        )
+
+    def _search_local_product_catalog(self, *, query: str, vendor: str = "") -> list[dict]:
+        query_tokens = set(tokenize(query))
+        matches = []
+        vendor_lower = vendor.lower()
+        for item in PRODUCT_CATALOG:
+            searchable = " ".join(
+                [
+                    item["vendor"],
+                    item["product_name"],
+                    item["family"],
+                    item["description"],
+                    item["fit_notes"],
+                    " ".join(item["keywords"]),
+                ]
+            )
+            score = cosine_similarity(Counter(query_tokens), Counter(tokenize(searchable)))
+            vendor_bonus = 0.18 if vendor_lower and vendor_lower in item["vendor"].lower() else 0.0
+            keyword_bonus = 0.06 * len({token for token in query_tokens if token in set(tokenize(" ".join(item["keywords"])))})
+            final_score = round(score + vendor_bonus + keyword_bonus, 4)
+            if final_score <= 0:
+                continue
+            matches.append(
+                {
+                    **item,
+                    "score": final_score,
+                    "source_origin": "local",
+                    "source_url": None,
+                }
+            )
+
+        matches.sort(key=lambda entry: entry["score"], reverse=True)
+        return matches
+
+    def _search_vendor_product_catalog_web(
+        self,
+        *,
+        query: str,
+        vendor: str,
+        query_tokens: set[str],
+    ) -> tuple[list[dict], list[str]]:
+        vendor_name = vendor or self._infer_vendor_from_text(query) or ""
+        if not vendor_name:
+            return [], ["Web catalog search skipped because no supported vendor was inferred."]
+
+        domains = self._domains_for_vendor(vendor_name)
+        if not domains:
+            return [], [f"Web catalog search skipped because no official domains are configured for vendor '{vendor_name}'."]
+
+        search_terms = f"{vendor_name} product {query}".strip()
+        result = self.search_web(
+            {
+                "query": search_terms,
+                "max_results": 5,
+                "domains_allowlist": domains,
+            }
+        )
+        matches: list[dict] = []
+        seen_names: set[str] = set()
+        for item in result.data.get("results", []):
+            candidate = self._web_result_to_product_match(
+                item=item,
+                vendor=vendor_name,
+                query_tokens=query_tokens,
+            )
+            if not candidate:
+                continue
+            dedupe_key = candidate["product_name"].lower()
+            if dedupe_key in seen_names:
+                continue
+            seen_names.add(dedupe_key)
+            matches.append(candidate)
+
+        matches.sort(key=lambda entry: entry["score"], reverse=True)
+        return matches, result.warnings
+
+    def _web_result_to_product_match(self, *, item: dict, vendor: str, query_tokens: set[str]) -> dict | None:
+        title = (item.get("title") or "").strip()
+        snippet = (item.get("snippet") or "").strip()
+        url = (item.get("url") or "").strip()
+        if not title or not url:
+            return None
+
+        product_name = self._infer_product_name_from_title(title=title, vendor=vendor)
+        if not product_name:
+            return None
+
+        searchable = " ".join(filter(None, [title, snippet, vendor, product_name]))
+        score = cosine_similarity(Counter(query_tokens), Counter(tokenize(searchable)))
+        vendor_bonus = 0.2 if vendor.lower() in f"{title} {snippet}".lower() else 0.0
+        product_bonus = 0.12 if any(token in tokenize(product_name) for token in query_tokens) else 0.0
+        final_score = round(min(0.98, score + vendor_bonus + product_bonus), 4)
+        if final_score <= 0.12:
+            return None
+
+        family = self._infer_family_from_text(f"{title} {snippet}")
+        description = snippet or title
+        return {
+            "vendor": vendor,
+            "product_name": product_name,
+            "family": family,
+            "description": description,
+            "keywords": sorted(set(tokenize(f"{title} {snippet}")))[:12],
+            "fit_notes": "Matched from official vendor web results against the current requirement query.",
+            "score": final_score,
+            "source_origin": "web",
+            "source_url": url,
+        }
+
+    def _merge_product_matches(self, local_matches: list[dict], web_matches: list[dict]) -> list[dict]:
+        merged: dict[tuple[str, str], dict] = {}
+        for item in local_matches + web_matches:
+            key = (item["vendor"].lower(), item["product_name"].lower())
+            existing = merged.get(key)
+            if not existing or item["score"] > existing["score"]:
+                merged[key] = item
+                continue
+            if not existing.get("source_url") and item.get("source_url"):
+                existing["source_url"] = item["source_url"]
+                existing["source_origin"] = "hybrid" if existing["source_origin"] != item["source_origin"] else existing["source_origin"]
+
+        for item in merged.values():
+            has_local = any(
+                candidate["vendor"].lower() == item["vendor"].lower()
+                and candidate["product_name"].lower() == item["product_name"].lower()
+                for candidate in local_matches
+            )
+            has_web = any(
+                candidate["vendor"].lower() == item["vendor"].lower()
+                and candidate["product_name"].lower() == item["product_name"].lower()
+                for candidate in web_matches
+            )
+            if has_local and has_web:
+                item["source_origin"] = "hybrid"
+
+        return sorted(merged.values(), key=lambda entry: entry["score"], reverse=True)
+
+    def _infer_vendor_from_text(self, text: str) -> str | None:
+        lowered = text.lower()
+        for alias in VENDOR_DOMAINS:
+            if alias in lowered:
+                if alias == "ale":
+                    return "Alcatel-Lucent Enterprise"
+                return "Alcatel-Lucent Enterprise"
+        return None
+
+    def _domains_for_vendor(self, vendor: str) -> list[str]:
+        lowered = vendor.lower()
+        domains = VENDOR_DOMAINS.get(lowered)
+        if domains:
+            return domains
+        for alias, candidate_domains in VENDOR_DOMAINS.items():
+            if alias in lowered or lowered in alias:
+                return candidate_domains
+        return []
+
+    def _infer_product_name_from_title(self, *, title: str, vendor: str) -> str | None:
+        cleaned = re.sub(r"\s+", " ", title).strip()
+        if not cleaned:
+            return None
+        patterns = [
+            rf"(?i){re.escape(vendor)}\s*[-:|]\s*(?P<name>[^|:-]+)",
+            r"(?i)(?P<name>(?:Omni|Rainbow)[A-Za-z0-9\s-]+)",
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, cleaned)
+            if match:
+                candidate = re.sub(r"\s+", " ", match.group("name")).strip(" -|:")
+                if len(candidate) >= 3:
+                    return candidate
+        parts = re.split(r"[|:-]", cleaned)
+        candidate = parts[0].strip()
+        if vendor and vendor.lower() in candidate.lower() and len(parts) > 1:
+            candidate = parts[1].strip()
+        if len(candidate) >= 3:
+            return candidate
+        return None
+
+    def _infer_family_from_text(self, text: str) -> str:
+        lowered = text.lower()
+        if any(term in lowered for term in ["wifi", "wireless", "wlan", "access point"]):
+            return "Wireless LAN"
+        if any(term in lowered for term in ["switch", "ethernet", "lan"]):
+            return "Campus Ethernet Switches"
+        if any(term in lowered for term in ["management", "monitoring", "policy"]):
+            return "Network Management"
+        if any(term in lowered for term in ["voice", "telephony", "communications", "collaboration"]):
+            return "Unified Communications"
+        return "Product Portfolio"
 
     def _search_candidates(self, workspace_id: str, query: str) -> list[SearchCandidate]:
         query_counter = Counter(tokenize(query))
@@ -531,3 +886,8 @@ class RealToolRegistry:
         ]
 
         return ToolResult(status="success", data={"content": "\n".join(lines)}, confidence=0.82)
+
+    def _clean_html(self, value: str) -> str:
+        text = re.sub(r"<[^>]+>", " ", value or "")
+        text = text.replace("&amp;", "&").replace("&quot;", '"').replace("&#x27;", "'")
+        return re.sub(r"\s+", " ", text).strip()

@@ -321,6 +321,11 @@ th {
   border-color: rgba(12, 122, 115, 0.28);
 }
 
+.agent-activity.cancelled {
+  background: linear-gradient(135deg, rgba(176, 77, 46, 0.08), rgba(255, 250, 241, 0.96));
+  border-color: rgba(176, 77, 46, 0.24);
+}
+
 .agent-activity-head {
   display: flex;
   align-items: center;
@@ -375,6 +380,11 @@ th {
 .agent-status-badge.failed {
   background: rgba(176, 77, 46, 0.14);
   color: var(--warn);
+}
+
+.agent-status-badge.cancelled {
+  background: rgba(180, 83, 9, 0.14);
+  color: #9a5b08;
 }
 
 .agent-task-copy {

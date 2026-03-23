@@ -12,6 +12,45 @@ class ActionExecutor:
         self.platform = platform
 
     def execute(self, action_name: str, instruction: str, state: WorkspaceState) -> ExecutionResult:
+        if action_name == "search_web":
+            results, diagnostics = self.platform.search_web_with_diagnostics(
+                workspace_id=state.workspace_id,
+                query=instruction,
+            )
+            return ExecutionResult(
+                action=action_name,
+                outputs={"web_findings": results},
+                warnings=diagnostics["warnings"],
+                summary={
+                    "provider": diagnostics["provider"],
+                    "count": diagnostics["count"],
+                    "warnings": diagnostics["warnings"],
+                    "confidence": diagnostics["confidence"],
+                },
+            )
+
+        if action_name == "search_product_catalog":
+            vendor = self._infer_vendor(instruction)
+            matches, diagnostics = self.platform.search_product_catalog_with_diagnostics(
+                workspace_id=state.workspace_id,
+                query=instruction,
+                vendor=vendor,
+                source_mode="hybrid",
+            )
+            return ExecutionResult(
+                action=action_name,
+                outputs={"product_matches": matches},
+                warnings=diagnostics["warnings"],
+                summary={
+                    "provider": diagnostics["provider"],
+                    "count": diagnostics["count"],
+                    "warnings": diagnostics["warnings"],
+                    "confidence": diagnostics["confidence"],
+                    "vendor": vendor,
+                    "source_mode": "hybrid",
+                },
+            )
+
         if action_name == "extract_requirements":
             workspace_documents = self.platform.list_documents(state.workspace_id)
             extraction_text = instruction
@@ -37,7 +76,11 @@ class ActionExecutor:
 
         if action_name == "generate_solution_options":
             solutions, diagnostics = self.platform.generate_solution_options_with_diagnostics(
-                SolutionGenerateRequest(workspace_id=state.workspace_id)
+                SolutionGenerateRequest(workspace_id=state.workspace_id),
+                extra_context={
+                    "web_findings": state.context.get("web_findings", []),
+                    "product_matches": state.context.get("product_matches", []),
+                },
             )
             return ExecutionResult(
                 action=action_name,
@@ -127,3 +170,9 @@ class ActionExecutor:
         if "proposed solution" in lowered:
             return "Proposed Solution"
         return "Executive Summary"
+
+    def _infer_vendor(self, instruction: str) -> str | None:
+        lowered = instruction.lower()
+        if "alcatel-lucent enterprise" in lowered or "alcatel lucent enterprise" in lowered or " ale " in f" {lowered} ":
+            return "Alcatel-Lucent Enterprise"
+        return None

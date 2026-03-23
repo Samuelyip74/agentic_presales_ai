@@ -9,7 +9,7 @@ from fastapi import UploadFile
 
 from app.core.config import get_settings
 from app.db.models import AgentRun, AgentRunLog, BomItem, ComplianceItem, Document, ProposalArtifact, Requirement, SolutionOption, Workspace
-from app.schemas.agent import AgentRunAccepted, AgentRunLogRead, AgentRunResponse, AgentRunStatusRead
+from app.schemas.agent import AgentRunAccepted, AgentRunCancelResponse, AgentRunLogRead, AgentRunResponse, AgentRunStatusRead
 from app.schemas.bom import BomGenerateRequest, BomItemRead
 from app.schemas.compliance import ComplianceBuildRequest, ComplianceItemRead
 from app.schemas.document import DocumentCreate, DocumentRead, DocumentTextCreate
@@ -251,15 +251,57 @@ class PlatformService:
         items = self.db.scalars(select(Requirement).where(Requirement.workspace_id == workspace_id)).all()
         return [RequirementRead.model_validate(item) for item in items]
 
+    def search_web_with_diagnostics(self, *, workspace_id: str, query: str) -> tuple[list[dict], dict]:
+        result = self.tools.search_web({"workspace_id": workspace_id, "query": query, "max_results": 5})
+        return (
+            result.data.get("results", []),
+            {
+                "provider": self.provider_name(),
+                "warnings": result.warnings,
+                "confidence": result.confidence,
+                "count": len(result.data.get("results", [])),
+            },
+        )
+
+    def search_product_catalog_with_diagnostics(
+        self,
+        *,
+        workspace_id: str,
+        query: str,
+        vendor: str | None = None,
+        source_mode: str = "hybrid",
+    ) -> tuple[list[dict], dict]:
+        result = self.tools.search_product_catalog(
+            {
+                "workspace_id": workspace_id,
+                "query": query,
+                "vendor": vendor,
+                "source_mode": source_mode,
+            }
+        )
+        return (
+            result.data.get("matches", []),
+            {
+                "provider": self.provider_name(),
+                "warnings": result.warnings,
+                "confidence": result.confidence,
+                "count": len(result.data.get("matches", [])),
+                "vendor": vendor,
+                "source_mode": source_mode,
+            },
+        )
+
     def generate_solution_options(self, payload: SolutionGenerateRequest) -> list[SolutionOptionRead]:
         solutions, _ = self.generate_solution_options_with_diagnostics(payload)
         return solutions
 
     def generate_solution_options_with_diagnostics(
-        self, payload: SolutionGenerateRequest
+        self, payload: SolutionGenerateRequest, *, extra_context: dict | None = None
     ) -> tuple[list[SolutionOptionRead], dict]:
         tool_payload = payload.model_dump()
         tool_payload["context"] = self.build_workspace_context(payload.workspace_id)
+        if extra_context:
+            tool_payload["context"] = {**tool_payload["context"], **extra_context}
         result = self.tools.generate_solution_options(tool_payload)
         created: list[SolutionOption] = []
         for option in result.data["options"]:
@@ -472,6 +514,31 @@ class PlatformService:
             select(AgentRun).where(AgentRun.workspace_id == workspace_id).order_by(AgentRun.created_at.desc())
         ).first()
         return self._serialize_agent_run(row) if row else None
+
+    def cancel_agent_run(self, run_id: str) -> AgentRunCancelResponse | None:
+        row = self.db.get(AgentRun, run_id)
+        if not row:
+            return None
+        if row.status in {"completed", "failed", "blocked", "cancelled"}:
+            return AgentRunCancelResponse(
+                run_id=row.id,
+                workspace_id=row.workspace_id,
+                status=row.status,
+                summary=row.summary,
+            )
+
+        row.status = "cancel_requested"
+        row.summary = "Cancellation requested. The agent will stop after the current step."
+        row.current_action = "Stop requested"
+        self.db.add(row)
+        self.db.commit()
+        self.db.refresh(row)
+        return AgentRunCancelResponse(
+            run_id=row.id,
+            workspace_id=row.workspace_id,
+            status=row.status,
+            summary=row.summary,
+        )
 
     def list_agent_logs(self, workspace_id: str) -> list[AgentRunLogRead]:
         items = self.db.scalars(

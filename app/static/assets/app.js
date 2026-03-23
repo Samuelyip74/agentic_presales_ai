@@ -43,6 +43,7 @@ const deleteWorkspaceButton = document.getElementById("delete-workspace");
 const documentFileInput = document.getElementById("document-file");
 const chatInput = document.getElementById("chat-input");
 const runDefaultFlowButton = document.getElementById("run-default-flow");
+const stopAgentButton = document.getElementById("stop-agent");
 const chatSubmitButton = chatForm.querySelector('button[type="submit"]');
 let activityTimer = null;
 let runPollTimer = null;
@@ -90,6 +91,12 @@ function inferAgentSteps(instruction) {
   const steps = [];
   const isPackage = ["bid package", "presales package", "response package", "full package"].some((phrase) => lowered.includes(phrase));
 
+  if (["search", "find", "latest", "current", "vendor", "product", "internet", "web"].some((term) => lowered.includes(term))) {
+    steps.push("Search web");
+  }
+  if (["vendor", "product", "catalog", "sku", "alcatel", "lucent", "enterprise"].some((term) => lowered.includes(term))) {
+    steps.push("Search product catalog");
+  }
   if (isPackage || ["requirement", "extract", "summary", "summarize", "intake", "analyze"].some((term) => lowered.includes(term))) {
     steps.push("Extract requirements");
   }
@@ -113,6 +120,7 @@ function setBusy(isBusy) {
   chatInput.disabled = isBusy;
   chatSubmitButton.disabled = isBusy;
   runDefaultFlowButton.disabled = isBusy;
+  stopAgentButton.disabled = !isBusy || !state.currentRunId;
   chatForm.classList.toggle("is-busy", isBusy);
 }
 
@@ -164,8 +172,12 @@ function renderAgentActivity() {
     ? `Elapsed: ${elapsedSeconds}s`
     : activity.lastSummary;
   const spinner = activity.running ? '<span class="agent-spinner"></span>' : "";
-  const badgeClass = activity.running ? "running" : (activity.status === "failed" ? "failed" : "completed");
-  const badgeLabel = activity.running ? "Running" : (activity.status === "failed" ? "Failed" : "Completed");
+  const badgeClass = activity.running
+    ? "running"
+    : (activity.status === "failed" ? "failed" : (activity.status === "cancelled" ? "cancelled" : "completed"));
+  const badgeLabel = activity.running
+    ? "Running"
+    : (activity.status === "failed" ? "Failed" : (activity.status === "cancelled" ? "Cancelled" : "Completed"));
   const planner = activity.planner;
   const plannerMarkup = planner
     ? `
@@ -191,7 +203,9 @@ function renderAgentActivity() {
         <strong>Planner activity:</strong> ${activity.running ? "Analyzing instruction and workspace state." : "Planner details not available yet."}
       </div>
     `;
-  agentActivity.className = activity.running ? "agent-activity running" : "agent-activity";
+  agentActivity.className = activity.running
+    ? "agent-activity running"
+    : (activity.status === "cancelled" ? "agent-activity cancelled" : "agent-activity");
   agentActivity.innerHTML = `
     <div class="agent-activity-head">
       <div class="agent-activity-title">${spinner}<span>${title}</span></div>
@@ -463,7 +477,7 @@ function renderChatRuns() {
     card.innerHTML = `
       <div class="section-head">
         <h2>${run.status}</h2>
-        <span class="agent-status-badge ${run.status === "running" ? "running" : "completed"}">${run.status}</span>
+          <span class="agent-status-badge ${run.status === "running" ? "running" : (run.status === "cancelled" ? "cancelled" : "completed")}">${run.status}</span>
       </div>
       <p><strong>Run:</strong> ${String(run.run_id).slice(0, 8)}</p>
       <p>${run.summary}</p>
@@ -688,6 +702,7 @@ async function runAgentInstruction(instruction) {
     });
     state.currentRunId = accepted.run_id;
     state.agentActivity.lastSummary = "Task accepted. Planner and executor are starting.";
+    stopAgentButton.disabled = false;
     renderAll();
     setStatus("Agent run started.");
 
@@ -709,9 +724,26 @@ async function runAgentInstruction(instruction) {
       clearInterval(activityTimer);
       activityTimer = null;
     }
+    stopAgentButton.disabled = true;
     setBusy(false);
     renderAgentActivity();
   }
+}
+
+async function stopAgentRun() {
+  if (!state.currentRunId) {
+    setStatus("No active run to stop.", true);
+    return;
+  }
+
+  const response = await api(`/api/agent/runs/${state.currentRunId}/cancel`, {
+    method: "POST",
+  });
+  state.agentActivity.lastSummary = response.summary || "Cancellation requested.";
+  state.agentActivity.status = response.status || "cancel_requested";
+  stopAgentButton.disabled = true;
+  renderAgentActivity();
+  setStatus(response.summary || "Cancellation requested.");
 }
 
 async function pollAgentRunUntilComplete(runId, instruction) {
@@ -732,7 +764,7 @@ async function pollAgentRunUntilComplete(runId, instruction) {
           state.agentActivity.lastSummary = `${run.current_action}. ${run.summary || ""}`.trim();
         }
 
-        if (["completed", "blocked", "failed"].includes(run.status)) {
+        if (["completed", "blocked", "failed", "cancelled"].includes(run.status)) {
           if (runPollTimer) {
             clearInterval(runPollTimer);
             runPollTimer = null;
@@ -805,6 +837,7 @@ document.getElementById("refresh-workspaces").addEventListener("click", () => lo
 document.getElementById("refresh-requirements").addEventListener("click", () => refreshRequirements().catch((error) => setStatus(error.message, true)));
 document.getElementById("refresh-logs").addEventListener("click", () => refreshLogs().catch((error) => setStatus(error.message, true)));
 deleteWorkspaceButton.addEventListener("click", () => deleteActiveWorkspace().catch((error) => setStatus(error.message, true)));
+stopAgentButton.addEventListener("click", () => stopAgentRun().catch((error) => setStatus(error.message, true)));
 document.getElementById("run-default-flow").addEventListener("click", () => {
   const instruction = "Summarize the tender, extract mandatory requirements, generate two solution options, build a compliance matrix, generate a BOM draft, and draft the executive summary.";
   document.getElementById("chat-input").value = instruction;

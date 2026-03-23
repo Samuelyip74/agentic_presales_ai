@@ -98,6 +98,81 @@ def test_agent_planner_infers_package_workflow() -> None:
     assert "compliance" in body["outputs"]
 
 
+def test_agent_planner_handles_search_requests() -> None:
+    workspace = client.post(
+        "/api/workspaces",
+        json={
+            "opportunity_id": "OPP-SEARCH",
+            "name": "Vendor Research",
+            "customer_name": "Enterprise Co",
+        },
+    ).json()
+
+    response = client.post(
+        "/api/agent/run",
+        json={
+            "workspace_id": workspace["id"],
+            "instruction": "Search Alcatel-Lucent Enterprise and propose the product that meets the requirements.",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "completed"
+    assert "web_findings" in body["outputs"]
+
+
+def test_product_catalog_search_tool() -> None:
+    workspace = client.post(
+        "/api/workspaces",
+        json={
+            "opportunity_id": "OPP-CAT",
+            "name": "Catalog Lookup",
+            "customer_name": "Network Co",
+        },
+    ).json()
+
+    response = client.post(
+        "/api/agent/run",
+        json={
+            "workspace_id": workspace["id"],
+            "instruction": "Recommend an Alcatel-Lucent Enterprise wireless product for campus Wi-Fi.",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "completed"
+    assert "product_matches" in body["outputs"]
+    assert body["outputs"]["product_matches"]
+    assert body["outputs"]["product_matches"][0]["source_origin"] in {"local", "web", "hybrid"}
+
+
+def test_cancel_agent_run_endpoint() -> None:
+    workspace = client.post(
+        "/api/workspaces",
+        json={
+            "opportunity_id": "OPP-CANCEL",
+            "name": "Cancelable Run",
+            "customer_name": "Ops Co",
+        },
+    ).json()
+
+    accepted = client.post(
+        "/api/agent/start",
+        json={
+            "workspace_id": workspace["id"],
+            "instruction": "Summarize the tender and build a proposal package.",
+        },
+    )
+    assert accepted.status_code == 200
+    run_id = accepted.json()["run_id"]
+
+    cancel_response = client.post(f"/api/agent/runs/{run_id}/cancel")
+    assert cancel_response.status_code == 200
+    assert cancel_response.json()["status"] in {"cancel_requested", "completed", "failed", "blocked", "cancelled"}
+
+
 def test_delete_workspace() -> None:
     workspace = client.post(
         "/api/workspaces",

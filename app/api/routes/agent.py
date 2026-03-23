@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
 from app.db.session import SessionLocal
-from app.schemas.agent import AgentRunAccepted, AgentRunLogRead, AgentRunRequest, AgentRunResponse, AgentRunStatusRead
+from app.schemas.agent import AgentRunAccepted, AgentRunCancelResponse, AgentRunLogRead, AgentRunRequest, AgentRunResponse, AgentRunStatusRead
 from app.services.agent import AgentOrchestrator
 from app.services.approvals import ApprovalService
 from app.services.platform import PlatformService
@@ -67,6 +67,14 @@ def start_agent_run(payload: AgentRunRequest, db: Session = Depends(get_db)) -> 
 @router.get("/runs/{run_id}", response_model=AgentRunStatusRead)
 def get_run_status(run_id: str, db: Session = Depends(get_db)) -> AgentRunStatusRead:
     run = PlatformService(db).get_agent_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return run
+
+
+@router.post("/runs/{run_id}/cancel", response_model=AgentRunCancelResponse)
+def cancel_run(run_id: str, db: Session = Depends(get_db)) -> AgentRunCancelResponse:
+    run = PlatformService(db).cancel_agent_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
     return run

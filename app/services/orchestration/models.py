@@ -16,6 +16,7 @@ class TaskPlan:
     desired_outputs: list[str]
     ordered_actions: list[str]
     notes: list[str] = field(default_factory=list)
+    force_actions: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)

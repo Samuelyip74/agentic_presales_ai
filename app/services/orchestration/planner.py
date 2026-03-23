@@ -33,7 +33,13 @@ class TaskPlanner:
 
     def next_action(self, plan: TaskPlan, state: WorkspaceState, completed_actions: set[str]) -> str | None:
         for action_name in plan.ordered_actions:
-            pending = self._resolve_action(action_name, state, completed_actions, seen=set())
+            pending = self._resolve_action(
+                action_name,
+                state,
+                completed_actions,
+                seen=set(),
+                force=action_name in plan.force_actions,
+            )
             if pending:
                 return pending
 
@@ -43,7 +49,7 @@ class TaskPlanner:
             action_name = self.output_to_action.get(output_name)
             if not action_name:
                 continue
-            pending = self._resolve_action(action_name, state, completed_actions, seen=set())
+            pending = self._resolve_action(action_name, state, completed_actions, seen=set(), force=False)
             if pending:
                 return pending
         return None
@@ -54,6 +60,7 @@ class TaskPlanner:
         state: WorkspaceState,
         completed_actions: set[str],
         seen: set[str],
+        force: bool,
     ) -> str | None:
         if action_name in seen:
             return None
@@ -61,17 +68,17 @@ class TaskPlanner:
         capability = self.capability_map.get(action_name)
         if not capability:
             return None
-        if action_name in completed_actions and all(state.has_output(output) for output in capability.produces):
+        if action_name in completed_actions:
             return None
         for required_output in capability.requires:
             if state.has_output(required_output):
                 continue
             prerequisite_action = self.output_to_action.get(required_output)
             if prerequisite_action:
-                pending = self._resolve_action(prerequisite_action, state, completed_actions, seen)
+                pending = self._resolve_action(prerequisite_action, state, completed_actions, seen, force=False)
                 if pending:
                     return pending
-        if all(state.has_output(output) for output in capability.produces):
+        if not force and all(state.has_output(output) for output in capability.produces):
             return None
         return action_name
 
@@ -85,7 +92,8 @@ class TaskPlanner:
                     "content": (
                         "You are a presales orchestration planner. Return valid JSON only. "
                         "Choose from the allowed actions and desired outputs. "
-                        "Plan the smallest grounded sequence that can satisfy the user's request."
+                        "Plan the smallest grounded sequence that can satisfy the user's request. "
+                        "If the user asks to search, recommend, propose, compare, evaluate, or refresh vendor-specific options, include force_actions for the actions that should rerun even if prior outputs already exist."
                     ),
                 },
                 {
@@ -108,6 +116,8 @@ class TaskPlanner:
         lowered = instruction.lower()
         desired_outputs: list[str] = []
         output_phrases = {
+            "web_findings": ["search", "find", "latest", "current", "vendor", "product", "internet", "web"],
+            "product_matches": ["vendor", "product", "catalog", "sku", "recommend", "alcatel", "lucent", "enterprise"],
             "requirements": ["requirement", "extract", "summary", "summarize", "intake", "analyze"],
             "solutions": ["solution", "option", "architecture", "design"],
             "compliance": ["compliance", "comply", "matrix"],
@@ -135,6 +145,7 @@ class TaskPlanner:
             desired_outputs=desired_outputs,
             ordered_actions=ordered_actions,
             notes=["planner-mode: local", "local-fallback-planner"],
+            force_actions=self._infer_force_actions(instruction, ordered_actions),
         )
 
     def _normalize_plan(self, payload: dict, instruction: str, state: WorkspaceState) -> TaskPlan:
@@ -161,6 +172,7 @@ class TaskPlanner:
             desired_outputs=list(dict.fromkeys(desired_outputs)),
             ordered_actions=list(dict.fromkeys(ordered_actions)),
             notes=["planner-mode: openai", *self._normalize_notes(payload.get("notes"))],
+            force_actions=self._normalize_force_actions(payload, instruction, ordered_actions),
         )
 
     def _normalize_action_name(self, value) -> str | None:
@@ -188,6 +200,24 @@ class TaskPlanner:
             return [value.strip()] if value.strip() else []
         if isinstance(value, list):
             return [str(item).strip() for item in value if str(item).strip()]
+        return []
+
+    def _normalize_force_actions(self, payload: dict, instruction: str, ordered_actions: list[str]) -> list[str]:
+        requested = payload.get("force_actions") or payload.get("rerun_actions") or []
+        normalized = []
+        for action in requested:
+            action_name = self._normalize_action_name(action)
+            if action_name and action_name in self.capability_map:
+                normalized.append(action_name)
+        if normalized:
+            return list(dict.fromkeys(normalized))
+        return self._infer_force_actions(instruction, ordered_actions)
+
+    def _infer_force_actions(self, instruction: str, ordered_actions: list[str]) -> list[str]:
+        lowered = instruction.lower()
+        refresh_terms = ["search", "find", "latest", "current", "recommend", "propose", "compare", "evaluate"]
+        if any(term in lowered for term in refresh_terms):
+            return ordered_actions
         return []
 
     def _state_summary(self, state: WorkspaceState) -> dict:

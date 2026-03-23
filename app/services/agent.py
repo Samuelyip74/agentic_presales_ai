@@ -29,6 +29,16 @@ class AgentOrchestrator:
         self.approvals = approvals
         self.capabilities = [
             ToolCapability(
+                name="search_web",
+                description="Search the public web for current external information relevant to the user's request.",
+                produces=["web_findings"],
+            ),
+            ToolCapability(
+                name="search_product_catalog",
+                description="Search a structured product catalog for vendor and product matches relevant to the request.",
+                produces=["product_matches"],
+            ),
+            ToolCapability(
                 name="extract_requirements",
                 description="Extract structured requirements from uploaded customer documents or provided text.",
                 produces=["requirements"],
@@ -70,6 +80,14 @@ class AgentOrchestrator:
         step_number = 1
         state = self._build_state(payload.workspace_id)
         completed_actions: set[str] = set()
+        if self._is_cancelled(run_id):
+            return self._build_cancelled_response(
+                payload=payload,
+                run_id=run_id,
+                outputs=outputs,
+                warnings=warnings,
+                provider=provider,
+            )
         self.platform.update_agent_run(
             run_id=run_id,
             status="running",
@@ -101,6 +119,15 @@ class AgentOrchestrator:
         )
         step_number += 1
 
+        if self._is_cancelled(run_id):
+            return self._build_cancelled_response(
+                payload=payload,
+                run_id=run_id,
+                outputs=outputs,
+                warnings=warnings,
+                provider=provider,
+            )
+
         plan = self.planner.create_plan(payload.instruction, state)
         self.platform.update_agent_run(
             run_id=run_id,
@@ -127,11 +154,21 @@ class AgentOrchestrator:
                 "desired_outputs": plan.desired_outputs,
                 "ordered_actions": plan.ordered_actions,
                 "notes": plan.notes,
+                "force_actions": plan.force_actions,
                 "provider": provider,
             },
             status="success",
         )
         step_number += 1
+
+        if self._is_cancelled(run_id):
+            return self._build_cancelled_response(
+                payload=payload,
+                run_id=run_id,
+                outputs=outputs,
+                warnings=warnings,
+                provider=provider,
+            )
 
         approval_message = self._handle_global_approvals(plan, payload, run_id, step_number)
         if approval_message:
@@ -157,6 +194,14 @@ class AgentOrchestrator:
             )
 
         while True:
+            if self._is_cancelled(run_id):
+                return self._build_cancelled_response(
+                    payload=payload,
+                    run_id=run_id,
+                    outputs=outputs,
+                    warnings=warnings,
+                    provider=provider,
+                )
             next_action = self.planner.next_action(plan, state, completed_actions)
             if self.policy.should_stop(step_count=step_number, pending_action=next_action):
                 break
@@ -209,6 +254,25 @@ class AgentOrchestrator:
             completed_actions.add(next_action)
             warnings.extend(result.warnings)
             outputs.update(result.outputs)
+            if self._is_cancelled(run_id):
+                self.platform.create_agent_log(
+                    workspace_id=payload.workspace_id,
+                    run_id=run_id,
+                    user_id=payload.user_id,
+                    step_number=step_number,
+                    action="Cancel run",
+                    tool_name=None,
+                    tool_input={"provider": provider},
+                    tool_output={"message": "Cancellation requested while the current step was executing."},
+                    status="cancelled",
+                )
+                return self._build_cancelled_response(
+                    payload=payload,
+                    run_id=run_id,
+                    outputs=outputs,
+                    warnings=warnings,
+                    provider=provider,
+                )
             self.platform.create_agent_log(
                 workspace_id=payload.workspace_id,
                 run_id=run_id,
@@ -232,7 +296,7 @@ class AgentOrchestrator:
                 status="success",
             )
             step_number += 1
-            state = self._build_state(payload.workspace_id)
+            state = self._build_state(payload.workspace_id, transient_outputs=outputs)
             self.platform.update_agent_run(
                 run_id=run_id,
                 status="running",
@@ -245,7 +309,10 @@ class AgentOrchestrator:
 
         summary = "Task completed with grounded workflow outputs."
         if not outputs:
-            summary = "Instruction captured. The planner found no executable task sequence."
+            summary = (
+                "The planner created a plan, but no new step was executed. "
+                "The requested outputs may already exist in the workspace, or the task needs additional supporting tools."
+            )
         elif warnings:
             summary = "Task completed with grounded workflow outputs and some provider fallbacks."
 
@@ -271,7 +338,44 @@ class AgentOrchestrator:
         )
         return response
 
-    def _build_state(self, workspace_id: str) -> WorkspaceState:
+    def _is_cancelled(self, run_id: str) -> bool:
+        run = self.platform.get_agent_run(run_id)
+        return bool(run and run.status == "cancel_requested")
+
+    def _build_cancelled_response(
+        self,
+        *,
+        payload: AgentRunRequest,
+        run_id: str,
+        outputs: dict,
+        warnings: list[str],
+        provider: str,
+    ) -> AgentRunResponse:
+        summary = "Run cancelled by user."
+        response = AgentRunResponse(
+            run_id=run_id,
+            workspace_id=payload.workspace_id,
+            status="cancelled",
+            summary=summary,
+            provider=provider,
+            outputs=outputs,
+            warnings=warnings,
+            instruction=payload.instruction,
+            current_action="Cancelled",
+        )
+        self.platform.update_agent_run(
+            run_id=run_id,
+            status=response.status,
+            summary=response.summary,
+            provider=response.provider,
+            outputs=response.outputs,
+            warnings=response.warnings,
+            current_action="Cancelled",
+            completed=True,
+        )
+        return response
+
+    def _build_state(self, workspace_id: str, transient_outputs: dict | None = None) -> WorkspaceState:
         context = self.platform.build_workspace_context(workspace_id)
         bom_count = self.db.scalar(select(func.count()).select_from(BomItem).where(BomItem.workspace_id == workspace_id)) or 0
         proposal_count = self.db.scalar(
@@ -280,6 +384,10 @@ class AgentOrchestrator:
         outputs_available: set[str] = set()
         if context.get("documents"):
             outputs_available.add("documents")
+        if transient_outputs and transient_outputs.get("web_findings"):
+            outputs_available.add("web_findings")
+        if transient_outputs and transient_outputs.get("product_matches"):
+            outputs_available.add("product_matches")
         if context.get("requirements"):
             outputs_available.add("requirements")
         if context.get("solutions"):
@@ -290,10 +398,15 @@ class AgentOrchestrator:
             outputs_available.add("bom")
         if proposal_count:
             outputs_available.add("proposal_artifact")
+        merged_context = dict(context)
+        if transient_outputs and transient_outputs.get("web_findings"):
+            merged_context["web_findings"] = transient_outputs["web_findings"]
+        if transient_outputs and transient_outputs.get("product_matches"):
+            merged_context["product_matches"] = transient_outputs["product_matches"]
         return WorkspaceState(
             workspace_id=workspace_id,
             provider=self.tools.provider_name(),
-            context=context,
+            context=merged_context,
             outputs_available=outputs_available,
             documents_count=len(context.get("documents") or []),
             requirements_count=len(context.get("requirements") or []),
@@ -311,6 +424,8 @@ class AgentOrchestrator:
 
     def _humanize_action(self, action_name: str) -> str:
         return {
+            "search_web": "Search web",
+            "search_product_catalog": "Search product catalog",
             "extract_requirements": "Extract requirements",
             "generate_solution_options": "Generate solution options",
             "build_compliance_matrix": "Build compliance matrix",

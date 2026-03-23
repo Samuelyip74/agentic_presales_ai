@@ -29,6 +29,13 @@ class AgentRunAccepted(BaseModel):
     status: str
 
 
+class AgentRunCancelResponse(BaseModel):
+    run_id: str
+    workspace_id: str
+    status: str
+    summary: str
+
+
 class AgentRunStatusRead(BaseModel):
     run_id: str
     workspace_id: str
